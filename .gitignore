@@ -37,3 +37,8 @@ build/
 *.env
 .env.local
 
+### Local AI Models ###
+models/
+*.onnx
+
+

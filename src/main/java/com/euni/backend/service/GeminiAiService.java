@@ -24,6 +24,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -37,7 +39,7 @@ public class GeminiAiService {
     @Value("${gemini.api-key:}")
     private String systemApiKey;
 
-    @Value("${gemini.model:gemini-2.0-flash-lite}")
+    @Value("${gemini.model:gemini-2.5-flash}")
     private String systemModel;
 
     private final AiPromptResolver promptResolver;
@@ -52,10 +54,6 @@ public class GeminiAiService {
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
-    private static final List<String> FALLBACK_MODELS = List.of(
-            "gemini-2.0-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"
-    );
-
     public record ResolvedConfig(AiProvider provider, String apiKey, String model, String baseUrl,
                                   Double temperature, Integer maxTokens) {}
 
@@ -66,9 +64,10 @@ public class GeminiAiService {
     public void streamGenerate(AiGenerateRequest request, SseEmitter emitter, String username) {
         long startTime = System.currentTimeMillis();
         String traceId = UUID.randomUUID().toString().substring(0, 8);
-        log.info("[AI-TRACE][{}] Yêu cầu AI | Type: {}, User: {}", traceId, request.getContentType(), username);
+        log.info("[AI-TRACE][{}] Yêu cầu AI | Type: {}, User: {}, ModelOverride: {}, CredIdOverride: {}",
+                traceId, request.getContentType(), username, request.getModelName(), request.getCredentialId());
 
-        ResolvedConfig config = resolveConfig(username, request.getContentType());
+        ResolvedConfig config = resolveConfig(username, request.getContentType(), request.getCredentialId(), request.getModelName());
         if (config == null || config.apiKey() == null || config.apiKey().isBlank()) {
             log.warn("[AI-TRACE][{}] Không tìm thấy API Key (User hoặc System). Dùng mock fallback.", traceId);
             streamMockResponse(emitter);
@@ -77,33 +76,191 @@ public class GeminiAiService {
 
         String promptText = promptResolver.buildFullPrompt(request);
 
-        if (config.provider() == AiProvider.OPENAI || config.provider() == AiProvider.DEEPSEEK || config.provider() == AiProvider.CUSTOM) {
-            openAiStreamingClient.streamChatCompletion(config.baseUrl(), config.apiKey(), config.model(),
-                    config.temperature(), config.maxTokens(), promptText, emitter, traceId);
+        Double effectiveTemp = request.getTemperature() != null ? request.getTemperature() : config.temperature();
+        Integer effectiveTokens = request.getMaxTokens() != null ? request.getMaxTokens() : config.maxTokens();
+        ResolvedConfig effectiveConfig = new ResolvedConfig(config.provider(), config.apiKey(), config.model(),
+                config.baseUrl(), effectiveTemp, effectiveTokens);
+
+        if (effectiveConfig.provider() == AiProvider.OPENAI || effectiveConfig.provider() == AiProvider.DEEPSEEK || effectiveConfig.provider() == AiProvider.CUSTOM) {
+            openAiStreamingClient.streamChatCompletion(effectiveConfig.baseUrl(), effectiveConfig.apiKey(), effectiveConfig.model(),
+                    effectiveConfig.temperature(), effectiveConfig.maxTokens(), promptText, emitter, traceId);
             return;
         }
 
-        executeGeminiStreaming(config, promptText, emitter, traceId, startTime);
+        executeGeminiStreaming(effectiveConfig, promptText, emitter, traceId, startTime);
     }
 
-    private ResolvedConfig resolveConfig(String username, String contentType) {
+    /**
+     * Dedicated system-level Gemini call for RAG tasks.
+     * Always uses system GEMINI_API_KEY and system model, completely ignoring user settings/BYOK.
+     */
+    public String generateSystemGeminiJson(String systemInstruction, String promptText) {
+        if (systemApiKey == null || systemApiKey.isBlank()) {
+            log.warn("[AI-RAG-SYSTEM] Chưa cấu hình GEMINI_API_KEY hệ thống (gemini.api-key).");
+            return null;
+        }
+
+        try {
+            Map<String, Object> reqBody = new HashMap<>();
+            if (systemInstruction != null && !systemInstruction.isBlank()) {
+                reqBody.put("systemInstruction", Map.of("parts", List.of(Map.of("text", systemInstruction))));
+            }
+            reqBody.put("contents", List.of(Map.of("role", "user", "parts", List.of(Map.of("text", promptText)))));
+            reqBody.put("generationConfig", Map.of(
+                    "temperature", 0.2,
+                    "maxOutputTokens", 4096,
+                    "responseMimeType", "application/json"
+            ));
+
+            String targetModel = sanitizeModelName(systemModel);
+            String url = String.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
+                    targetModel, systemApiKey.trim());
+
+            String jsonPayload = objectMapper.writeValueAsString(reqBody);
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
+                    .timeout(Duration.ofSeconds(60))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                JsonNode root = objectMapper.readTree(response.body());
+                JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
+                if (!textNode.isMissingNode()) {
+                    return textNode.asText();
+                }
+            } else {
+                log.warn("[AI-RAG-SYSTEM] Gemini generateContent trả lỗi HTTP {}: {}", response.statusCode(), response.body());
+            }
+        } catch (Exception e) {
+            log.error("[AI-RAG-SYSTEM] Lỗi khi gọi System Gemini: {}", e.getMessage(), e);
+        }
+        return null;
+    }
+
+    /**
+     * Synchronous JSON generation using Gemini generateContent API (or OpenAI if configured).
+     * Enforces valid structured JSON response.
+     */
+    public String generateSyncJson(String systemInstruction, String promptText, String username) {
+        ResolvedConfig config = resolveConfig(username, "RAG_MATERIAL", null, null);
+        if (config == null || config.apiKey() == null || config.apiKey().isBlank()) {
+            log.warn("[AI-SYNC] Không tìm thấy API Key để gọi AI.");
+            return null;
+        }
+
+        try {
+            if (config.provider() == AiProvider.OPENAI || config.provider() == AiProvider.DEEPSEEK || config.provider() == AiProvider.CUSTOM) {
+                String baseUrl = config.baseUrl() != null && !config.baseUrl().isBlank()
+                        ? config.baseUrl().replaceAll("/+$", "") + "/chat/completions"
+                        : "https://api.openai.com/v1/chat/completions";
+
+                List<Map<String, String>> messages = new ArrayList<>();
+                if (systemInstruction != null && !systemInstruction.isBlank()) {
+                    messages.add(Map.of("role", "system", "content", systemInstruction));
+                }
+                messages.add(Map.of("role", "user", "content", promptText));
+
+                Map<String, Object> reqBody = Map.of(
+                        "model", config.model() != null ? config.model() : "gpt-4o-mini",
+                        "messages", messages,
+                        "temperature", 0.2,
+                        "response_format", Map.of("type", "json_object")
+                );
+
+                String jsonPayload = objectMapper.writeValueAsString(reqBody);
+                HttpRequest request = HttpRequest.newBuilder()
+                        .uri(URI.create(baseUrl))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + config.apiKey())
+                        .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
+                        .timeout(Duration.ofSeconds(60))
+                        .build();
+
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                if (response.statusCode() == 200) {
+                    JsonNode root = objectMapper.readTree(response.body());
+                    return root.path("choices").path(0).path("message").path("content").asText(null);
+                } else {
+                    log.warn("[AI-SYNC] OpenAI call failed {}: {}", response.statusCode(), response.body());
+                }
+                return null;
+            }
+
+            // Gemini generateContent
+            Map<String, Object> reqBody = new HashMap<>();
+            if (systemInstruction != null && !systemInstruction.isBlank()) {
+                reqBody.put("systemInstruction", Map.of("parts", List.of(Map.of("text", systemInstruction))));
+            }
+            reqBody.put("contents", List.of(Map.of("role", "user", "parts", List.of(Map.of("text", promptText)))));
+            reqBody.put("generationConfig", Map.of(
+                    "temperature", 0.2,
+                    "maxOutputTokens", 4096,
+                    "responseMimeType", "application/json"
+            ));
+
+            String targetModel = sanitizeModelName(config.model());
+            String url = String.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
+                    targetModel, config.apiKey().trim());
+
+            String jsonPayload = objectMapper.writeValueAsString(reqBody);
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
+                    .timeout(Duration.ofSeconds(60))
+                    .build();
+
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                JsonNode root = objectMapper.readTree(response.body());
+                JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
+                if (!textNode.isMissingNode()) {
+                    return textNode.asText();
+                }
+            } else {
+                log.warn("[AI-SYNC] Gemini generateContent failed {}: {}", response.statusCode(), response.body());
+            }
+        } catch (Exception e) {
+            log.error("[AI-SYNC] Lỗi khi gọi generateSyncJson: {}", e.getMessage(), e);
+        }
+        return null;
+    }
+
+    private ResolvedConfig resolveConfig(String username, String contentType, Long reqCredentialId, String reqModelName) {
         if (username != null && !username.isBlank()) {
             Optional<User> userOpt = userRepository.findByUsername(username);
             if (userOpt.isPresent()) {
                 Long userId = userOpt.get().getId();
+
+                // 1. Nếu client chỉ định rõ credentialId
+                if (reqCredentialId != null) {
+                    Optional<UserAiCredential> credOpt = credentialRepository.findByIdAndUserId(reqCredentialId, userId);
+                    if (credOpt.isPresent() && credOpt.get().isActive()) {
+                        return toResolvedConfig(credOpt.get(), reqModelName, 0.5, 4096);
+                    }
+                }
+
+                // 2. Lấy cấu hình phân công theo taskType trong bảng UserAiModelConfig
                 Optional<UserAiModelConfig> modelOpt = modelConfigService.getEffectiveConfig(userId, contentType);
                 if (modelOpt.isPresent() && modelOpt.get().getCredential() != null && modelOpt.get().getCredential().isActive()) {
-                    return toResolvedConfig(modelOpt.get().getCredential(), modelOpt.get().getModelName(),
+                    String effModel = reqModelName != null && !reqModelName.isBlank() ? reqModelName : modelOpt.get().getModelName();
+                    return toResolvedConfig(modelOpt.get().getCredential(), effModel,
                             modelOpt.get().getTemperature(), modelOpt.get().getMaxTokens());
                 }
+
+                // 3. Fallback lấy credential kích hoạt đầu tiên của user
                 List<UserAiCredential> activeCreds = credentialRepository.findActiveByUserId(userId);
                 if (!activeCreds.isEmpty()) {
-                    return toResolvedConfig(activeCreds.get(0), null, 0.5, 4096);
+                    return toResolvedConfig(activeCreds.get(0), reqModelName, 0.5, 4096);
                 }
             }
         }
         if (systemApiKey != null && !systemApiKey.isBlank()) {
-            return new ResolvedConfig(AiProvider.GEMINI, systemApiKey.trim(), systemModel, null, 0.5, 4096);
+            String effModel = reqModelName != null && !reqModelName.isBlank() ? reqModelName : systemModel;
+            return new ResolvedConfig(AiProvider.GEMINI, systemApiKey.trim(), effModel, null, 0.5, 4096);
         }
         return null;
     }
@@ -111,7 +268,7 @@ public class GeminiAiService {
     private ResolvedConfig toResolvedConfig(UserAiCredential cred, String model, Double temp, Integer maxTokens) {
         String decryptedKey = cryptoService.decrypt(cred.getEncryptedApiKey(), cred.getEncryptionIv());
         String effectiveModel = model != null && !model.isBlank() ? model :
-                (cred.getProvider() == AiProvider.GEMINI ? "gemini-2.0-flash-lite" : "gpt-4o-mini");
+                (cred.getProvider() == AiProvider.GEMINI ? "gemini-2.5-flash" : "gpt-4o-mini");
         return new ResolvedConfig(cred.getProvider(), decryptedKey, effectiveModel, cred.getBaseUrl(), temp, maxTokens);
     }
 
@@ -125,9 +282,6 @@ public class GeminiAiService {
             String targetModel = sanitizeModelName(config.model());
 
             HttpResponse<InputStream> response = executeGeminiRequest(targetModel, jsonPayload, config.apiKey(), traceId);
-            if (response != null && response.statusCode() == 404) {
-                response = retryFallbackModels(targetModel, jsonPayload, config.apiKey(), traceId);
-            }
 
             if (response == null || response.statusCode() != 200) {
                 int code = response != null ? response.statusCode() : 500;
@@ -152,43 +306,61 @@ public class GeminiAiService {
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))
-                .timeout(Duration.ofSeconds(60))
+                .timeout(Duration.ofSeconds(180))
                 .build();
         return httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-    }
-
-    private HttpResponse<InputStream> retryFallbackModels(String originalModel, String payload, String key, String traceId) {
-        for (String fallback : FALLBACK_MODELS) {
-            if (fallback.equalsIgnoreCase(originalModel)) continue;
-            try {
-                HttpResponse<InputStream> res = executeGeminiRequest(fallback, payload, key, traceId);
-                if (res != null && res.statusCode() == 200) return res;
-            } catch (Exception ignored) {}
-        }
-        return null;
     }
 
     private void streamGeminiChunks(InputStream is, SseEmitter emitter, String traceId, long startTime) throws Exception {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (!line.startsWith("data: ")) continue;
-                String data = line.substring(6).trim();
+                String trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) continue;
+                String data = trimmed.substring(trimmed.indexOf("data:") + 5).trim();
                 if ("[DONE]".equalsIgnoreCase(data)) break;
+                if (data.isEmpty()) continue;
+
                 try {
                     JsonNode root = objectMapper.readTree(data);
-                    JsonNode parts = root.path("candidates").path(0).path("content").path("parts");
-                    if (parts.isArray() && !parts.isEmpty()) {
-                        String chunk = parts.get(0).path("text").asText("");
-                        if (!chunk.isEmpty()) emitter.send(chunk);
+
+                    if (root.has("error")) {
+                        String errMsg = root.path("error").path("message").asText("Lỗi không xác định từ Gemini");
+                        int errCode = root.path("error").path("code").asInt(500);
+                        log.error("[AI-TRACE][{}] Gemini stream error HTTP {}: {}", traceId, errCode, errMsg);
+                        emitter.send(SseEmitter.event().data("<p class=\"text-rose-600\"><strong>Lỗi Gemini (" + errCode + "):</strong> " + errMsg + "</p>"));
+                        return;
                     }
-                } catch (Exception ignored) {}
+
+                    JsonNode candidate = root.path("candidates").path(0);
+                    if (candidate.has("finishReason")) {
+                        String finishReason = candidate.path("finishReason").asText();
+                        if (!finishReason.isBlank() && !"STOP".equalsIgnoreCase(finishReason) && !"null".equalsIgnoreCase(finishReason)) {
+                            log.warn("[AI-TRACE][{}] Gemini stream candidate finishReason: {}", traceId, finishReason);
+                            if ("MAX_TOKENS".equalsIgnoreCase(finishReason)) {
+                                emitter.send("\n<p class=\"text-amber-600 text-[11px] italic mt-2\">⚠ Nội dung bị ngắt do vượt quá giới hạn token (MAX_TOKENS). Vui lòng chọn Max Tokens cao hơn (8,192 tokens) trong Tùy chỉnh mô hình.</p>");
+                            } else if ("SAFETY".equalsIgnoreCase(finishReason)) {
+                                emitter.send("\n<p class=\"text-rose-600 text-[11px] italic mt-2\">⚠ Nội dung bị dừng bởi bộ lọc an toàn của mô hình (SAFETY).</p>");
+                            }
+                        }
+                    }
+
+                    JsonNode parts = candidate.path("content").path("parts");
+                    if (parts.isArray() && !parts.isEmpty()) {
+                        for (JsonNode part : parts) {
+                            String chunk = part.path("text").asText("");
+                            if (!chunk.isEmpty()) emitter.send(chunk);
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("[AI-TRACE][{}] Error parsing SSE line [{}]: {}", traceId, data, e.getMessage());
+                }
             }
         }
     }
 
     private String sanitizeModelName(String raw) {
-        if (raw == null || raw.isBlank()) return "gemini-2.0-flash-lite";
+        if (raw == null || raw.isBlank()) return "gemini-2.5-flash";
         String t = raw.trim();
         return t.startsWith("models/") ? t.substring(7) : t;
     }

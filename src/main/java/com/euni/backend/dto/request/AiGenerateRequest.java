@@ -14,6 +14,10 @@ public class AiGenerateRequest {
     private String action;
     private String contentType;
     private Map<String, Object> metadata;
+    private String modelName;
+    private Long credentialId;
+    private Double temperature;
+    private Integer maxTokens;
 }
 
 

@@ -5,6 +5,7 @@ import com.euni.backend.dto.request.TestConnectionRequest;
 import com.euni.backend.dto.request.UserAiCredentialRequest;
 import com.euni.backend.dto.response.ApiResponse;
 import com.euni.backend.dto.response.TestConnectionResponse;
+import com.euni.backend.entity.enums.AiProvider;
 import com.euni.backend.service.UserAiCredentialService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -53,5 +54,21 @@ public class UserAiCredentialController extends BaseController {
             @RequestBody TestConnectionRequest request,
             Principal principal) {
         return ok(credentialService.testConnection(principal.getName(), request));
+    }
+
+    @GetMapping("/{id}/models")
+    public ResponseEntity<ApiResponse<List<String>>> getAvailableModels(
+            @PathVariable Long id,
+            @RequestParam(defaultValue = "false") boolean refresh,
+            Principal principal) {
+        return ok(credentialService.fetchAvailableModels(principal.getName(), id, refresh));
+    }
+
+    @GetMapping("/models-by-provider")
+    public ResponseEntity<ApiResponse<List<String>>> getAvailableModelsByProvider(
+            @RequestParam AiProvider provider,
+            @RequestParam(defaultValue = "false") boolean refresh,
+            Principal principal) {
+        return ok(credentialService.fetchAvailableModelsByProvider(principal != null ? principal.getName() : null, provider, refresh));
     }
 }

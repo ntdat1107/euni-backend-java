@@ -57,6 +57,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/health", "/api/v1/health/**").permitAll()
                         .requestMatchers("/api/v1/public/**").permitAll()
                         .requestMatchers("/api/ai/**").authenticated()
+                        .requestMatchers("/api/v1/rag/**").authenticated()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(exception -> exception
