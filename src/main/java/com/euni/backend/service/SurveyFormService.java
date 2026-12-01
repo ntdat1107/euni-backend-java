@@ -37,6 +37,7 @@ public class SurveyFormService {
     private final SurveyCampaignStepRepository stepRepository;
     private final ProgramRepository programRepository;
     private final ObjectMapper objectMapper;
+    private final WorkflowStepGuardService stepGuardService;
 
     @Transactional(readOnly = true)
     public SurveyFormDto getFormForStep(Long stepId) {
@@ -66,6 +67,7 @@ public class SurveyFormService {
     public SurveyFormDto saveForm(Long stepId, SurveyFormSaveRequest request, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, false, null, false);
 
         SurveyForm currentForm = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElse(null);
@@ -212,6 +214,7 @@ public class SurveyFormService {
     public SurveyFormDto submitReview(Long stepId, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, false, null, false);
 
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -231,6 +234,7 @@ public class SurveyFormService {
     public SurveyFormDto recallSubmission(Long stepId, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, false, null, false);
 
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -253,6 +257,7 @@ public class SurveyFormService {
     public SurveyFormDto approveDesign(Long stepId, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, true, null, false);
 
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -272,6 +277,7 @@ public class SurveyFormService {
     public SurveyFormDto rejectDesign(Long stepId, String reason, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, true, reason, true);
 
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -291,6 +297,7 @@ public class SurveyFormService {
     public SurveyFormDto publishForm(Long stepId, String username) {
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, false, null, false);
 
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -324,6 +331,7 @@ public class SurveyFormService {
         // Yêu cầu 3: Đang khảo sát rồi thì approver có thể cho phép sửa form khảo sát, khi đó khóa link cũ
         SurveyCampaignStep step = stepRepository.findById(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyCampaignStep", "id", stepId));
+        stepGuardService.validateFormAction(step, true, null, false);
 
         SurveyForm oldForm = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
@@ -414,6 +422,9 @@ public class SurveyFormService {
     public SurveyFormDto closeForm(Long stepId, String username) {
         SurveyForm form = formRepository.findByCampaignStepIdAndIsCurrentTrueAndDeletedFalse(stepId)
                 .orElseThrow(() -> new ResourceNotFoundException("SurveyForm for Step", "stepId", stepId));
+        if (form.getCampaignStep() != null) {
+            stepGuardService.validateFormAction(form.getCampaignStep(), true, null, false);
+        }
 
         form.setStatus(SurveyFormStatus.CLOSED);
         form.setUpdatedBy(username);

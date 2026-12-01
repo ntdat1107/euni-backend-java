@@ -4,6 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
 import java.util.Map;
 
 @Data
@@ -18,6 +19,8 @@ public class AiGenerateRequest {
     private Long credentialId;
     private Double temperature;
     private Integer maxTokens;
+    private List<Map<String, String>> history;
+    private Object currentDraft;
 }
 
 

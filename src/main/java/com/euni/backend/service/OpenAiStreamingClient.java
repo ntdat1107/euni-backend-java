@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -18,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Slf4j
 @Component
@@ -31,10 +33,18 @@ public class OpenAiStreamingClient {
 
     public void streamChatCompletion(String baseUrl, String apiKey, String model, Double temperature,
                                      Integer maxTokens, String promptText, SseEmitter emitter, String traceId) {
+        streamChatCompletion(baseUrl, apiKey, model, temperature, maxTokens, promptText, emitter, traceId, null);
+    }
+
+    public void streamChatCompletion(String baseUrl, String apiKey, String model, Double temperature,
+                                     Integer maxTokens, String promptText, SseEmitter emitter, String traceId,
+                                     AtomicBoolean isCancelled) {
         String targetUrl = resolveTargetUrl(baseUrl);
         log.info("[AI-TRACE][{}] Khởi tạo OpenAI-compatible request | URL: {}, Model: {}", traceId, targetUrl, model);
 
         try {
+            if (isCancelled != null && isCancelled.get()) return;
+
             Map<String, Object> bodyMap = Map.of(
                     "model", model != null && !model.isBlank() ? model : "gpt-4o-mini",
                     "messages", List.of(Map.of("role", "user", "content", promptText)),
@@ -58,18 +68,33 @@ public class OpenAiStreamingClient {
                 return;
             }
 
-            processStream(response.body(), emitter, traceId);
+            processStream(response.body(), emitter, traceId, isCancelled);
             emitter.complete();
+        } catch (InterruptedException e) {
+            log.info("[AI-TRACE][{}] OpenAI streaming request bị ngắt (Interrupted): client đã dừng", traceId);
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
+            if (isCancelled != null && isCancelled.get()) {
+                log.info("[AI-TRACE][{}] OpenAI streaming đã hủy bởi client", traceId);
+                return;
+            }
             log.error("[AI-TRACE][{}] OpenAI streaming failed: {}", traceId, e.getMessage());
             try { emitter.completeWithError(e); } catch (Exception ignored) {}
         }
     }
 
-    private void processStream(InputStream is, SseEmitter emitter, String traceId) throws Exception {
+    private void processStream(InputStream is, SseEmitter emitter, String traceId, AtomicBoolean isCancelled) throws Exception {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (isCancelled != null && isCancelled.get()) {
+                    log.info("[AI-TRACE][{}] Client đã dừng. Hủy đọc stream OpenAI.", traceId);
+                    break;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    log.info("[AI-TRACE][{}] Thread bị ngắt. Hủy đọc stream OpenAI.", traceId);
+                    break;
+                }
                 if (!line.startsWith("data: ")) continue;
                 String data = line.substring(6).trim();
                 if ("[DONE]".equalsIgnoreCase(data)) break;
@@ -79,8 +104,15 @@ public class OpenAiStreamingClient {
                     JsonNode choices = root.path("choices");
                     if (choices.isArray() && !choices.isEmpty()) {
                         String delta = choices.get(0).path("delta").path("content").asText("");
-                        if (!delta.isEmpty()) emitter.send(delta);
+                        if (!delta.isEmpty()) {
+                            if (isCancelled != null && isCancelled.get()) break;
+                            emitter.send(delta);
+                        }
                     }
+                } catch (IOException | IllegalStateException e) {
+                    log.info("[AI-TRACE][{}] Emitter client đã ngắt kết nối ({}). Hủy đọc stream OpenAI.", traceId, e.getMessage());
+                    if (isCancelled != null) isCancelled.set(true);
+                    break;
                 } catch (Exception ignored) {}
             }
         }

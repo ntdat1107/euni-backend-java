@@ -55,7 +55,9 @@ public class LibraryMaterialRagService {
         }
 
         // Luôn sử dụng System Key của Gemini
+        long t0 = System.currentTimeMillis();
         String vectorString = geminiEmbeddingService.getEmbeddingVectorString(queryText, null);
+        long t1 = System.currentTimeMillis();
 
         List<LibraryMaterialSearchResult> rawResults;
         if (vectorString != null && !vectorString.isBlank() && materialRepository.countWithEmbeddings() > 0) {
@@ -71,8 +73,11 @@ public class LibraryMaterialRagService {
                     ? request.getCourseName() : queryText;
             rawResults = materialRepository.searchByKeyword(keyword, limit);
         }
+        long t2 = System.currentTimeMillis();
 
         if (rawResults.isEmpty()) {
+            log.info("[RAG-METRICS] endpoint=recommend | embedMs={} | vectorMs={} | enrichMs=0 | totalMs={} | hits=0",
+                    t1 - t0, t2 - t1, t2 - t0);
             return Collections.emptyList();
         }
 
@@ -84,6 +89,9 @@ public class LibraryMaterialRagService {
         } catch (Exception e) {
             log.warn("[RAG-ENRICH] Không thể gọi Gemini làm giàu reference: {}", e.getMessage());
         }
+        long t3 = System.currentTimeMillis();
+        log.info("[RAG-METRICS] endpoint=recommend | embedMs={} | vectorMs={} | enrichMs={} | totalMs={} | hits={}",
+                t1 - t0, t2 - t1, t3 - t2, t3 - t0, baseResponses.size());
 
         return baseResponses;
     }
@@ -211,7 +219,7 @@ public class LibraryMaterialRagService {
             }
             """;
 
-        String json = geminiAiService.generateSystemGeminiJson(sys, sb.toString());
+        String json = geminiAiService.generateSystemGeminiJson(sys, sb.toString(), request.getModelName());
         if (json == null || json.isBlank()) return;
 
         try {
@@ -243,7 +251,9 @@ public class LibraryMaterialRagService {
             return Collections.emptyList();
         }
         int effectiveLimit = limit > 0 ? limit : 10;
+        long t0 = System.currentTimeMillis();
         String vectorString = geminiEmbeddingService.getEmbeddingVectorString(query, null);
+        long t1 = System.currentTimeMillis();
 
         List<LibraryMaterialSearchResult> rawResults;
         if (vectorString != null && materialRepository.countWithEmbeddings() > 0) {
@@ -251,6 +261,9 @@ public class LibraryMaterialRagService {
         } else {
             rawResults = materialRepository.searchByKeyword(query, effectiveLimit);
         }
+        long t2 = System.currentTimeMillis();
+        log.info("[RAG-METRICS] endpoint=search | embedMs={} | vectorMs={} | totalMs={} | hits={}",
+                t1 - t0, t2 - t1, t2 - t0, rawResults.size());
         return rawResults.stream().map(r -> mapToResponse(r, null)).toList();
     }
 

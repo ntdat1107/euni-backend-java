@@ -7,6 +7,7 @@ import com.euni.backend.dto.response.ApiResponse;
 import com.euni.backend.service.SurveyCampaignService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -31,24 +32,27 @@ public class SurveyCampaignController extends BaseController {
     }
 
     @PostMapping
+    @PreAuthorize("hasAnyRole('ADMIN', 'DTDH', 'DEAN')")
     public ResponseEntity<ApiResponse<SurveyCampaignDto>> create(@RequestBody SurveyCampaignRequest request) {
         return ok("Tạo đợt khảo sát thành công", campaignService.create(request));
     }
 
     @PutMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DTDH', 'DEAN')")
     public ResponseEntity<ApiResponse<SurveyCampaignDto>> update(@PathVariable Long id, @RequestBody SurveyCampaignRequest request) {
         return ok("Cập nhật đợt khảo sát thành công", campaignService.update(id, request));
     }
 
     @DeleteMapping("/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DTDH', 'DEAN')")
     public ResponseEntity<ApiResponse<Void>> delete(@PathVariable Long id) {
         campaignService.delete(id);
         return ok("Đã hủy đợt khảo sát thành công", null);
     }
 
     @PostMapping("/{id}/cancel")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DTDH', 'DEAN')")
     public ResponseEntity<ApiResponse<SurveyCampaignDto>> cancel(@PathVariable Long id) {
-        // TODO: RBAC Permission Check (PERM_SURVEY_CAMPAIGN_CANCEL)
         return ok("Đã hủy đợt khảo sát thành công", campaignService.cancelCampaign(id));
     }
 
@@ -85,6 +89,7 @@ public class SurveyCampaignController extends BaseController {
     }
 
     @PostMapping("/{id}/approve")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DEAN', 'COUNCIL')")
     public ResponseEntity<ApiResponse<Void>> approveCampaign(@PathVariable Long id) {
         campaignService.approveCampaign(id);
         return ok("Phê duyệt đợt khảo sát và đồng bộ dữ liệu thành công", null);

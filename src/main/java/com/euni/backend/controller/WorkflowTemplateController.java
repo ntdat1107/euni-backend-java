@@ -8,6 +8,7 @@ import com.euni.backend.entity.enums.WorkflowStatus;
 import com.euni.backend.service.WorkflowTemplateService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -43,11 +44,13 @@ public class WorkflowTemplateController extends BaseController {
     }
 
     @PostMapping("/save-official")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<ApiResponse<WorkflowTemplateResponse>> saveOfficial(@RequestBody WorkflowTemplateRequest request) {
         return ok(templateService.saveOfficialTemplate(request));
     }
 
     @PostMapping("/sync-draft")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<ApiResponse<WorkflowDraftResponse>> syncDraft(@RequestBody WorkflowTemplateRequest request) {
         return ok(templateService.syncDraft(request));
     }
@@ -67,6 +70,7 @@ public class WorkflowTemplateController extends BaseController {
     }
 
     @PatchMapping("/{id}/status")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<ApiResponse<WorkflowTemplateResponse>> updateStatus(
             @PathVariable Long id,
             @RequestBody Map<String, String> body) {

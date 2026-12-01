@@ -49,6 +49,7 @@ public class SurveyCampaignService {
     private final CourseLearningOutcomeRepository courseLearningOutcomeRepository;
     private final CloPiMapRepository cloPiMapRepository;
     private final CoursePiMapRepository coursePiMapRepository;
+    private final WorkflowStepGuardService stepGuardService;
 
     @Transactional(readOnly = true)
     public List<SurveyCampaignDto> getAll() {
@@ -297,6 +298,8 @@ public class SurveyCampaignService {
             }
         }
 
+        stepGuardService.validateStepSaveTransition(step, resultData, status, reviewNote);
+
         try {
             JsonNode incomingNode = objectMapper.readTree(resultData);
             if (incomingNode != null && incomingNode.isObject() && incomingNode.has("courseId")) {
@@ -351,29 +354,9 @@ public class SurveyCampaignService {
 
         if ("UNDER_REVIEW".equalsIgnoreCase(step.getStatus())) {
             archiveStepReviewNote(step);
-        } else if (reviewNote != null) {
-            try {
-                ObjectNode configNode;
-                if (step.getConfiguration() != null && !step.getConfiguration().isBlank()) {
-                    JsonNode parsed = objectMapper.readTree(step.getConfiguration());
-                    configNode = parsed.isObject() ? (ObjectNode) parsed : objectMapper.createObjectNode();
-                } else {
-                    configNode = objectMapper.createObjectNode();
-                }
-                configNode.put("reviewNote", reviewNote);
-                configNode.put("reviewedAt", java.time.Instant.now().toString());
-                String currentUser = "Hệ thống";
-                try {
-                    Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-                    if (auth != null && auth.isAuthenticated() && !"anonymousUser".equals(auth.getPrincipal())) {
-                        currentUser = auth.getName();
-                    }
-                } catch (Exception ignored) {}
-                configNode.put("reviewedBy", currentUser);
-                step.setConfiguration(objectMapper.writeValueAsString(configNode));
-            } catch (Exception e) {
-                log.warn("Error updating reviewNote in step configuration", e);
-            }
+            recordStepAuditField(step, "submittedBy", "submittedAt", null);
+        } else if (reviewNote != null || "COMPLETED".equalsIgnoreCase(step.getStatus())) {
+            recordStepAuditField(step, "reviewedBy", "reviewedAt", reviewNote);
         }
 
         SurveyCampaignStep saved = stepRepository.save(step);
@@ -893,6 +876,10 @@ public class SurveyCampaignService {
         ProgramCourse pc = programCourseRepository.findByProgramIdAndCourseId(campaign.getProgram().getId(), courseId)
                 .orElseThrow(() -> new ResourceNotFoundException("ProgramCourse", "program/course", campaign.getProgram().getId() + "/" + courseId));
 
+        SurveyCampaignStep s5Step = resolveCourseDetailStep(campaign, data.get("stepId"));
+        String requestedStatus = data.get("status") != null ? data.get("status").toString() : "COMPLETED";
+        stepGuardService.validateCourseDetailSave(s5Step, requestedStatus);
+
         Syllabus syllabus = syllabusRepository.findFirstByProgramCourseIdAndDeletedFalseOrderByVersionDesc(pc.getId())
                 .orElseGet(() -> Syllabus.builder()
                         .programCourse(pc)
@@ -940,6 +927,31 @@ public class SurveyCampaignService {
                 .build();
     }
 
+    private void recordStepAuditField(SurveyCampaignStep step, String userKey, String timeKey, String reviewNote) {
+        try {
+            ObjectNode configNode;
+            if (step.getConfiguration() != null && !step.getConfiguration().isBlank()) {
+                JsonNode parsed = objectMapper.readTree(step.getConfiguration());
+                configNode = parsed.isObject() ? (ObjectNode) parsed : objectMapper.createObjectNode();
+            } else {
+                configNode = objectMapper.createObjectNode();
+            }
+            if (reviewNote != null) {
+                configNode.put("reviewNote", reviewNote);
+            }
+            configNode.put(timeKey, java.time.Instant.now().toString());
+            String currentUser = "Hệ thống";
+            Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+            if (auth != null && auth.isAuthenticated() && !"anonymousUser".equals(auth.getPrincipal())) {
+                currentUser = auth.getName();
+            }
+            configNode.put(userKey, currentUser);
+            step.setConfiguration(objectMapper.writeValueAsString(configNode));
+        } catch (Exception e) {
+            log.warn("Error recording step audit fields", e);
+        }
+    }
+
     private void archiveStepReviewNote(SurveyCampaignStep step) {
         if (step.getConfiguration() != null && !step.getConfiguration().isBlank()) {
             try {
@@ -964,6 +976,24 @@ public class SurveyCampaignService {
                 log.warn("Error archiving review note in step config", e);
             }
         }
+    }
+
+    private SurveyCampaignStep resolveCourseDetailStep(SurveyCampaign campaign, Object stepIdObj) {
+        List<SurveyCampaignStep> steps = stepRepository.findByCampaignIdOrderByStepIndexAsc(campaign.getId());
+        if (stepIdObj != null) {
+            try {
+                Long sid = Long.valueOf(stepIdObj.toString());
+                for (SurveyCampaignStep s : steps) {
+                    if (sid.equals(s.getId())) return s;
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        for (SurveyCampaignStep s : steps) {
+            if ("S5_CLO".equals(extractScreenCode(s.getConfiguration()))) {
+                return s;
+            }
+        }
+        return null;
     }
 
     private SurveyCampaignStepDto convertToStepDto(SurveyCampaignStep entity) {

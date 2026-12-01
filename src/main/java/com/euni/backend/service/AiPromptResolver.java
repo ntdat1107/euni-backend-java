@@ -611,6 +611,7 @@ public class AiPromptResolver {
             QUY TẮC ĐỊNH DẠNG BẮT BUỘC:
             - BẮT BUỘC CHỈ trả về duy nhất một chuỗi JSON hợp lệ, KHÔNG bao bọc trong ```json hoặc ```, KHÔNG sinh bất kỳ văn bản giải thích hay mã HTML nào ngoài cấu trúc JSON.
             - Sử dụng đúng tên các khóa (keys) theo hướng dẫn bên dưới.
+            - Trong JSON trả về, LUÔN KÈM THEO trường "suggestedFollowUps": ["Gợi ý 1...", "Gợi ý 2...", "Gợi ý 3..."] gồm 3 câu lệnh/câu hỏi ngắn gọn, thực tế để người dùng có thể nhấp chọn hỏi tiếp nhằm tinh chỉnh hoặc mở rộng kết quả này.
             """).append("\n\n");
         sb.append(getPromptTemplateContent(promptCode)).append("\n\n");
 
@@ -620,10 +621,49 @@ public class AiPromptResolver {
             sb.append("\n");
         }
 
+        if (request.getCurrentDraft() != null) {
+            String draftStr;
+            if (request.getCurrentDraft() instanceof String str) {
+                draftStr = str;
+            } else {
+                try {
+                    draftStr = new com.fasterxml.jackson.databind.ObjectMapper()
+                            .writerWithDefaultPrettyPrinter()
+                            .writeValueAsString(request.getCurrentDraft());
+                } catch (Exception e) {
+                    draftStr = String.valueOf(request.getCurrentDraft());
+                }
+            }
+            if (!draftStr.isBlank()) {
+                sb.append("--- BẢN THIẾT KẾ HIỆN TẠI (CURRENT DRAFT CẦN TINH CHỈNH HOẶC KẾ THỪA) ---\n");
+                sb.append("(Dưới đây là cấu trúc JSON hiện có từ lượt trước. Hãy bảo toàn dữ liệu sẵn có, kế thừa và tinh chỉnh/bổ sung trên nền bản này theo yêu cầu mới nhất của người dùng):\n");
+                sb.append(draftStr).append("\n\n");
+            }
+        }
+
+        if (request.getHistory() != null && !request.getHistory().isEmpty()) {
+            sb.append("--- TIẾN TRÌNH HỘI THOẠI TRƯỚC ĐÓ (CONVERSATION HISTORY) ---\n");
+            List<Map<String, String>> hist = request.getHistory();
+            int startIdx = Math.max(0, hist.size() - 6);
+            for (int i = startIdx; i < hist.size(); i++) {
+                Map<String, String> msg = hist.get(i);
+                if (msg == null) continue;
+                String role = msg.get("role");
+                String content = msg.get("content");
+                if (content == null || content.isBlank()) continue;
+                String sender = "assistant".equalsIgnoreCase(role) ? "Trợ lý AI" : "Người dùng";
+                if ("assistant".equalsIgnoreCase(role) && content.length() > 300) {
+                    content = content.substring(0, 300) + "... [Đã cấu trúc dữ liệu JSON]";
+                }
+                sb.append(sender).append(": ").append(content).append("\n");
+            }
+            sb.append("\n");
+        }
+
         if (!action.isEmpty()) {
             sb.append("Tác vụ cụ thể: ").append(action).append("\n");
         }
-        sb.append("Yêu cầu của người dùng: ").append(userPrompt);
+        sb.append("Yêu cầu mới nhất của người dùng: ").append(userPrompt);
         return sb.toString();
     }
 

@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Slf4j
 @Service
@@ -58,14 +60,23 @@ public class GeminiAiService {
                                   Double temperature, Integer maxTokens) {}
 
     public void streamGenerate(AiGenerateRequest request, SseEmitter emitter) {
-        streamGenerate(request, emitter, null);
+        streamGenerate(request, emitter, null, null);
     }
 
     public void streamGenerate(AiGenerateRequest request, SseEmitter emitter, String username) {
+        streamGenerate(request, emitter, username, null);
+    }
+
+    public void streamGenerate(AiGenerateRequest request, SseEmitter emitter, String username, AtomicBoolean isCancelled) {
         long startTime = System.currentTimeMillis();
         String traceId = UUID.randomUUID().toString().substring(0, 8);
         log.info("[AI-TRACE][{}] Yêu cầu AI | Type: {}, User: {}, ModelOverride: {}, CredIdOverride: {}",
                 traceId, request.getContentType(), username, request.getModelName(), request.getCredentialId());
+
+        if (isCancelled != null && isCancelled.get()) {
+            log.info("[AI-TRACE][{}] Yêu cầu đã bị hủy trước khi khởi tạo", traceId);
+            return;
+        }
 
         ResolvedConfig config = resolveConfig(username, request.getContentType(), request.getCredentialId(), request.getModelName());
         if (config == null || config.apiKey() == null || config.apiKey().isBlank()) {
@@ -83,11 +94,11 @@ public class GeminiAiService {
 
         if (effectiveConfig.provider() == AiProvider.OPENAI || effectiveConfig.provider() == AiProvider.DEEPSEEK || effectiveConfig.provider() == AiProvider.CUSTOM) {
             openAiStreamingClient.streamChatCompletion(effectiveConfig.baseUrl(), effectiveConfig.apiKey(), effectiveConfig.model(),
-                    effectiveConfig.temperature(), effectiveConfig.maxTokens(), promptText, emitter, traceId);
+                    effectiveConfig.temperature(), effectiveConfig.maxTokens(), promptText, emitter, traceId, isCancelled);
             return;
         }
 
-        executeGeminiStreaming(effectiveConfig, promptText, emitter, traceId, startTime);
+        executeGeminiStreaming(effectiveConfig, promptText, emitter, traceId, startTime, isCancelled);
     }
 
     /**
@@ -95,6 +106,10 @@ public class GeminiAiService {
      * Always uses system GEMINI_API_KEY and system model, completely ignoring user settings/BYOK.
      */
     public String generateSystemGeminiJson(String systemInstruction, String promptText) {
+        return generateSystemGeminiJson(systemInstruction, promptText, null);
+    }
+
+    public String generateSystemGeminiJson(String systemInstruction, String promptText, String modelOverride) {
         if (systemApiKey == null || systemApiKey.isBlank()) {
             log.warn("[AI-RAG-SYSTEM] Chưa cấu hình GEMINI_API_KEY hệ thống (gemini.api-key).");
             return null;
@@ -112,7 +127,8 @@ public class GeminiAiService {
                     "responseMimeType", "application/json"
             ));
 
-            String targetModel = sanitizeModelName(systemModel);
+            String rawModel = (modelOverride != null && !modelOverride.isBlank()) ? modelOverride : systemModel;
+            String targetModel = sanitizeModelName(rawModel);
             String url = String.format("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
                     targetModel, systemApiKey.trim());
 
@@ -124,9 +140,17 @@ public class GeminiAiService {
                     .timeout(Duration.ofSeconds(60))
                     .build();
 
+            long t0 = System.currentTimeMillis();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            long elapsedMs = System.currentTimeMillis() - t0;
             if (response.statusCode() == 200) {
                 JsonNode root = objectMapper.readTree(response.body());
+                JsonNode usage = root.path("usageMetadata");
+                if (!usage.isMissingNode()) {
+                    log.info("[AI-RAG-SYSTEM] Metrics | model={} | totalMs={} | promptTokens={} | outputTokens={} | totalTokens={}",
+                            targetModel, elapsedMs, usage.path("promptTokenCount").asInt(-1),
+                            usage.path("candidatesTokenCount").asInt(-1), usage.path("totalTokenCount").asInt(-1));
+                }
                 JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
                 if (!textNode.isMissingNode()) {
                     return textNode.asText();
@@ -213,9 +237,17 @@ public class GeminiAiService {
                     .timeout(Duration.ofSeconds(60))
                     .build();
 
+            long t0 = System.currentTimeMillis();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            long elapsedMs = System.currentTimeMillis() - t0;
             if (response.statusCode() == 200) {
                 JsonNode root = objectMapper.readTree(response.body());
+                JsonNode usage = root.path("usageMetadata");
+                if (!usage.isMissingNode()) {
+                    log.info("[AI-RAG-SYSTEM] Metrics | model={} | totalMs={} | promptTokens={} | outputTokens={} | totalTokens={}",
+                            targetModel, elapsedMs, usage.path("promptTokenCount").asInt(-1),
+                            usage.path("candidatesTokenCount").asInt(-1), usage.path("totalTokenCount").asInt(-1));
+                }
                 JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
                 if (!textNode.isMissingNode()) {
                     return textNode.asText();
@@ -272,8 +304,10 @@ public class GeminiAiService {
         return new ResolvedConfig(cred.getProvider(), decryptedKey, effectiveModel, cred.getBaseUrl(), temp, maxTokens);
     }
 
-    private void executeGeminiStreaming(ResolvedConfig config, String promptText, SseEmitter emitter, String traceId, long startTime) {
+    private void executeGeminiStreaming(ResolvedConfig config, String promptText, SseEmitter emitter, String traceId, long startTime, AtomicBoolean isCancelled) {
         try {
+            if (isCancelled != null && isCancelled.get()) return;
+
             Map<String, Object> reqBody = Map.of(
                     "contents", List.of(Map.of("role", "user", "parts", List.of(Map.of("text", promptText)))),
                     "generationConfig", Map.of("temperature", config.temperature(), "maxOutputTokens", config.maxTokens())
@@ -291,9 +325,16 @@ public class GeminiAiService {
                 return;
             }
 
-            streamGeminiChunks(response.body(), emitter, traceId, startTime);
+            streamGeminiChunks(response.body(), emitter, traceId, startTime, isCancelled);
             emitter.complete();
+        } catch (InterruptedException e) {
+            log.info("[AI-TRACE][{}] Gemini request bị ngắt (Interrupted): client đã dừng", traceId);
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
+            if (isCancelled != null && isCancelled.get()) {
+                log.info("[AI-TRACE][{}] Gemini streaming đã hủy bởi client", traceId);
+                return;
+            }
             log.error("[AI-TRACE][{}] Gemini streaming failed: {}", traceId, e.getMessage());
             try { emitter.completeWithError(e); } catch (Exception ignored) {}
         }
@@ -311,10 +352,22 @@ public class GeminiAiService {
         return httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
     }
 
-    private void streamGeminiChunks(InputStream is, SseEmitter emitter, String traceId, long startTime) throws Exception {
+    private void streamGeminiChunks(InputStream is, SseEmitter emitter, String traceId, long startTime, AtomicBoolean isCancelled) throws Exception {
+        long firstTokenMs = -1L;
+        int promptTokens = -1;
+        int outputTokens = -1;
+        int totalTokens = -1;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (isCancelled != null && isCancelled.get()) {
+                    log.info("[AI-TRACE][{}] Client đã dừng. Hủy đọc stream Gemini.", traceId);
+                    break;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    log.info("[AI-TRACE][{}] Thread bị ngắt. Hủy đọc stream Gemini.", traceId);
+                    break;
+                }
                 String trimmed = line.trim();
                 if (!trimmed.startsWith("data:")) continue;
                 String data = trimmed.substring(trimmed.indexOf("data:") + 5).trim();
@@ -330,6 +383,13 @@ public class GeminiAiService {
                         log.error("[AI-TRACE][{}] Gemini stream error HTTP {}: {}", traceId, errCode, errMsg);
                         emitter.send(SseEmitter.event().data("<p class=\"text-rose-600\"><strong>Lỗi Gemini (" + errCode + "):</strong> " + errMsg + "</p>"));
                         return;
+                    }
+
+                    JsonNode usage = root.path("usageMetadata");
+                    if (!usage.isMissingNode() && usage.isObject()) {
+                        if (usage.has("promptTokenCount")) promptTokens = usage.path("promptTokenCount").asInt(promptTokens);
+                        if (usage.has("candidatesTokenCount")) outputTokens = usage.path("candidatesTokenCount").asInt(outputTokens);
+                        if (usage.has("totalTokenCount")) totalTokens = usage.path("totalTokenCount").asInt(totalTokens);
                     }
 
                     JsonNode candidate = root.path("candidates").path(0);
@@ -349,12 +409,33 @@ public class GeminiAiService {
                     if (parts.isArray() && !parts.isEmpty()) {
                         for (JsonNode part : parts) {
                             String chunk = part.path("text").asText("");
-                            if (!chunk.isEmpty()) emitter.send(chunk);
+                            if (!chunk.isEmpty()) {
+                                if (isCancelled != null && isCancelled.get()) break;
+                                if (firstTokenMs < 0) {
+                                    firstTokenMs = System.currentTimeMillis() - startTime;
+                                }
+                                emitter.send(chunk);
+                            }
                         }
                     }
+                } catch (IOException | IllegalStateException e) {
+                    log.info("[AI-TRACE][{}] Emitter client đã ngắt kết nối ({}). Hủy đọc stream Gemini.", traceId, e.getMessage());
+                    if (isCancelled != null) isCancelled.set(true);
+                    break;
                 } catch (Exception e) {
                     log.warn("[AI-TRACE][{}] Error parsing SSE line [{}]: {}", traceId, data, e.getMessage());
                 }
+            }
+            long totalMs = System.currentTimeMillis() - startTime;
+            log.info("[AI-TRACE][{}] Metrics | ttftMs={} | totalMs={} | promptTokens={} | outputTokens={} | totalTokens={}",
+                    traceId, firstTokenMs, totalMs, promptTokens, outputTokens, totalTokens);
+            if (isCancelled == null || !isCancelled.get()) {
+                try {
+                    String usageJson = String.format(
+                            "{\"traceId\":\"%s\",\"ttftMs\":%d,\"totalMs\":%d,\"promptTokens\":%d,\"outputTokens\":%d,\"totalTokens\":%d}",
+                            traceId, firstTokenMs, totalMs, promptTokens, outputTokens, totalTokens);
+                    emitter.send(SseEmitter.event().comment("ai-usage " + usageJson));
+                } catch (Exception ignored) {}
             }
         }
     }
